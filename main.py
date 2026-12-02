@@ -17,15 +17,18 @@ The output directory is resolved in this order:
 
 The output directory itself is never removed; only entry.png inside it
 is written. After writing, the program validates the gate itself:
-the output must be a whole PNG or JPEG (checked by magic bytes),
-at most 1,048,576 bytes, and at most 1024x1024 pixels. Any violation
-fails loudly with a non-zero exit code.
+the output must be a whole PNG or JPEG (checked by magic bytes, with
+the PNG IHDR checksum verified and the PNG chunk list walked to a
+proper IEND terminator, so a truncated file is rejected), at most
+1,048,576 bytes, and at most 1024x1024 pixels. Any violation fails
+loudly with a non-zero exit code.
 """
 
 import os
 import shutil
 import struct
 import sys
+import zlib
 
 MAX_BYTES = 1_048_576
 MAX_DIMENSION = 1024
@@ -47,14 +50,45 @@ def resolve_output_dir(argv):
 
 
 def png_dimensions(data):
-    """Return (width, height) from a PNG byte string, or None if invalid."""
+    """Return (width, height) from a PNG byte string, or None if invalid.
+
+    Also verifies the IHDR chunk's CRC, so a header whose bytes were
+    damaged in transit is rejected instead of trusted.
+    """
     if len(data) < 33 or data[:8] != PNG_MAGIC:
         return None
     # IHDR chunk: length (4 bytes) + type "IHDR" (4 bytes) + width + height.
     if data[12:16] != b"IHDR":
         return None
+    # IHDR CRC covers the chunk type and its 13 data bytes (bytes 12..29)
+    # and is stored in bytes 29..33.
+    stored_crc = struct.unpack(">I", data[29:33])[0]
+    if zlib.crc32(data[12:29]) & 0xFFFFFFFF != stored_crc:
+        return None
     width, height = struct.unpack(">II", data[16:24])
     return width, height
+
+
+def png_structure_ok(data):
+    """Walk the PNG chunk list; require a whole file ending in IEND.
+
+    Catches files truncated mid-stream — a chunk whose declared length
+    runs past the end of the file, or a missing IEND terminator — even
+    when the header itself parses fine.
+    """
+    pos = 8
+    while True:
+        if pos + 8 > len(data):
+            return False
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        chunk_type = data[pos + 4:pos + 8]
+        # Chunk payload + CRC must fit inside the file.
+        if pos + 12 + length > len(data):
+            return False
+        if chunk_type == b"IEND":
+            # IEND is empty and must be the last thing in the file.
+            return length == 0 and pos + 12 + length == len(data)
+        pos += 12 + length
 
 
 def jpeg_dimensions(data):
@@ -85,6 +119,10 @@ def jpeg_dimensions(data):
 
 def validate_gate(path, data):
     """Enforce the competition gate; raise ValueError on any violation."""
+    if len(data) == 0:
+        raise ValueError(
+            "gate violated: %s is empty (zero bytes)" % path
+        )
     if len(data) > MAX_BYTES:
         raise ValueError(
             "gate violated: %s is %d bytes, over the 1,048,576-byte limit"
@@ -104,8 +142,13 @@ def validate_gate(path, data):
         )
     if dimensions is None:
         raise ValueError(
-            "gate violated: %s is a %s but its header is truncated or "
-            "corrupt" % (path, fmt)
+            "gate violated: %s is a %s but its header is truncated, "
+            "corrupt, or its IHDR checksum fails" % (path, fmt)
+        )
+    if fmt == "PNG" and not png_structure_ok(data):
+        raise ValueError(
+            "gate violated: %s is a PNG but its chunk list is truncated "
+            "or does not end in IEND" % path
         )
     width, height = dimensions
     if width > MAX_DIMENSION or height > MAX_DIMENSION:
